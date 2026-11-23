@@ -1,0 +1,184 @@
+// coil-ffi against tests/native/ffitest.c (`make test` builds it and passes
+// its path and sha256 in COIL_FFI_TESTLIB and COIL_FFI_TESTLIB_SHA256).
+
+use coil_ffi::{Arg, FfiError, FfiErrorKind, Function, Library, Ptr, StructType, Type, Value};
+use env::var;
+use tests::assert;
+use text::Text;
+
+fn testlib() -> Library {
+    let path = var("COIL_FFI_TESTLIB").ok() ?? panic "set COIL_FFI_TESTLIB (run `make test`)";
+    let sha = var("COIL_FFI_TESTLIB_SHA256").ok() ?? panic "set COIL_FFI_TESTLIB_SHA256";
+    return match Library::open(path, sha) {
+        Result::Ok(l) => l,
+        Result::Err(e) => panic e.message,
+    };
+}
+
+fn kind(Result<Value, FfiError> r) -> Option<FfiErrorKind> {
+    return match r {
+        Result::Ok(_) => Option::None,
+        Result::Err(e) => Option::Some(e.kind),
+    };
+}
+
+fn fun(Library lib, string name, Vec<Type> params, Type ret) -> Function {
+    return match lib.function(name, params, ret) {
+        Result::Ok(f) => f,
+        Result::Err(e) => panic e.message,
+    };
+}
+
+fn point() -> StructType {
+    return match StructType::new(Vec::from([Type::Int32, Type::Int32])) {
+        Result::Ok(s) => s,
+        Result::Err(e) => panic e.message,
+    };
+}
+
+test("integers of each width") {
+    let lib = testlib();
+    let add = fun(lib, "add", Vec::from([Type::Int, Type::Int]), Type::Int);
+    assert!(add.call(Vec::from([Arg::Int(40), Arg::Int(2)])) == Result::Ok(Value::Int(42)));
+    let neg = fun(lib, "neg32", Vec::from([Type::Int32]), Type::Int32);
+    assert!(neg.call(Vec::from([Arg::Int(7)])) == Result::Ok(Value::Int(-7)));
+    let low = fun(lib, "low_byte", Vec::from([Type::UInt32]), Type::UInt8);
+    assert!(low.call(Vec::from([Arg::Int(511)])) == Result::Ok(Value::Int(255)));
+    let m1 = fun(lib, "minus_one8", Vec::new(), Type::Int8);
+    assert!(m1.call(Vec::new()) == Result::Ok(Value::Int(-1)));
+}
+
+test("floats, bools, strings and void") {
+    let lib = testlib();
+    let scale = fun(lib, "scale", Vec::from([Type::Float, Type::Int]), Type::Float);
+    assert!(scale.call(Vec::from([Arg::Float(1.5), Arg::Int(4)])) == Result::Ok(Value::Float(6.0)));
+    let both = fun(lib, "both", Vec::from([Type::Bool, Type::Bool]), Type::Bool);
+    assert!(
+        both.call(Vec::from([Arg::Bool(true), Arg::Bool(true)])) == Result::Ok(Value::Bool(true)),
+    );
+    assert!(
+        both.call(Vec::from([Arg::Bool(true), Arg::Bool(false)])) == Result::Ok(Value::Bool(false)),
+    );
+    let length = fun(lib, "length", Vec::from([Type::String]), Type::Int);
+    assert!(length.call(Vec::from([Arg::Str("héllo")])) == Result::Ok(Value::Int(6)));
+    let greeting = fun(lib, "greeting", Vec::new(), Type::String);
+    assert!(greeting.call(Vec::new()) == Result::Ok(Value::Str("hello from C")));
+    let nothing = fun(lib, "nothing", Vec::new(), Type::Void);
+    assert!(nothing.call(Vec::new()) == Result::Ok(Value::Unit));
+}
+
+test("structs by value, nested") {
+    let lib = testlib();
+    let p = point();
+    assert!(p.size == 8 && p.offsets[1] == 4);
+    let make = fun(lib, "make_point", Vec::from([Type::Int32, Type::Int32]), Type::Struct(p));
+    assert!(
+        make.call(Vec::from([Arg::Int(3), Arg::Int(-4)])) ==
+        Result::Ok(Value::Struct(Vec::from([Value::Int(3), Value::Int(-4)]))),
+    );
+    let manhattan = fun(lib, "manhattan", Vec::from([Type::Struct(p)]), Type::Int);
+    assert!(
+        manhattan.call(Vec::from([Arg::Struct(Vec::from([Arg::Int(5), Arg::Int(6)]))])) ==
+        Result::Ok(Value::Int(11)),
+    );
+    let seg = match StructType::new(Vec::from([Type::Struct(p), Type::Struct(p), Type::Float])) {
+        Result::Ok(s) => s,
+        Result::Err(e) => panic e.message,
+    };
+    assert!(seg.size == 24 && seg.offsets[2] == 16);
+    let flip = fun(lib, "flip", Vec::from([Type::Struct(seg)]), Type::Struct(seg));
+    let a = Arg::Struct(Vec::from([Arg::Int(1), Arg::Int(2)]));
+    let b = Arg::Struct(Vec::from([Arg::Int(3), Arg::Int(4)]));
+    let got = flip.call(Vec::from([Arg::Struct(Vec::from([a, b, Arg::Float(0.5)]))]));
+    let want = Value::Struct(
+        Vec::from(
+            [
+                Value::Struct(Vec::from([Value::Int(3), Value::Int(4)])),
+                Value::Struct(Vec::from([Value::Int(1), Value::Int(2)])),
+                Value::Float(1.0),
+            ],
+        ),
+    );
+    assert!(got == Result::Ok(want));
+}
+
+test("variadic calls") {
+    let lib = testlib();
+    let sum_n = match lib.variadic("sum_n", Vec::from([Type::Int]), Type::Int) {
+        Result::Ok(f) => f,
+        Result::Err(e) => panic e.message,
+    };
+    assert!(
+        sum_n.call(Vec::from([Arg::Int(3), Arg::Int(1), Arg::Int(2), Arg::Int(3)])) ==
+        Result::Ok(Value::Int(6)),
+    );
+    let mix = match lib.variadic("mix", Vec::from([Type::Int]), Type::Float) {
+        Result::Ok(f) => f,
+        Result::Err(e) => panic e.message,
+    };
+    assert!(
+        mix.call(Vec::from([Arg::Int(2), Arg::Float(0.25), Arg::Float(0.5)])) ==
+        Result::Ok(Value::Float(0.75)),
+    );
+}
+
+test("C memory by address") {
+    let lib = testlib();
+    let squares = fun(lib, "squares_ptr", Vec::new(), Type::Ptr);
+    let addr = squares.call(Vec::new()).ok() ?? panic "squares_ptr";
+    assert!(Ptr::read_ints(addr.int(), 4) == Result::Ok(Vec::from([0, 1, 4, 9])));
+    assert!(Ptr::read_i64(addr.int(), 24) == 9);
+    let mem = Ptr::alloc(16);
+    Ptr::write_i32(mem, 0, -5);
+    Ptr::write_f64(mem, 8, 2.5);
+    assert!(Ptr::read_i32(mem, 0) == -5 && Ptr::read_u32(mem, 0) == 4294967291);
+    assert!(Ptr::read_f64(mem, 8) == 2.5);
+    Ptr::write_bytes(mem, Vec::from([104 as byte, 105 as byte, 0 as byte]));
+    assert!(Ptr::read_string(mem) == "hi");
+    assert!(Ptr::read_bytes(mem, 2) == Vec::from([104 as byte, 105 as byte]));
+    Ptr::free(mem);
+    let s = Ptr::string("kept by C");
+    assert!(Ptr::read_string(s) == "kept by C");
+    Ptr::free(s);
+    assert!(Ptr::read_ints(0, 1).is_err());
+}
+
+test("errors before anything is called") {
+    let lib = testlib();
+    let add = fun(lib, "add", Vec::from([Type::Int, Type::Int]), Type::Int);
+    assert!(kind(add.call(Vec::from([Arg::Int(1)]))) == Option::Some(FfiErrorKind::ArityMismatch));
+    assert!(
+        kind(add.call(Vec::from([Arg::Int(1), Arg::Str("2")]))) ==
+        Option::Some(FfiErrorKind::TypeMismatch),
+    );
+    let missing = match lib.function("no_such_symbol", Vec::new(), Type::Void) {
+        Result::Ok(_) => Option::None,
+        Result::Err(e) => Option::Some(e.kind),
+    };
+    assert!(missing == Option::Some(FfiErrorKind::SymbolNotFound));
+    let void_param = match lib.function("add", Vec::from([Type::Void]), Type::Int) {
+        Result::Ok(_) => Option::None,
+        Result::Err(e) => Option::Some(e.kind),
+    };
+    assert!(void_param == Option::Some(FfiErrorKind::InvalidSignature));
+}
+
+test("a library opens only with its sha256") {
+    let path = var("COIL_FFI_TESTLIB").ok() ?? panic "COIL_FFI_TESTLIB";
+    let wrong = match Library::open(
+        path,
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    ) {
+        Result::Ok(_) => Option::None,
+        Result::Err(e) => Option::Some(e.kind),
+    };
+    assert!(wrong == Option::Some(FfiErrorKind::HashMismatch));
+    let gone = match Library::open(path + ".missing", "00") {
+        Result::Ok(_) => Option::None,
+        Result::Err(e) => Option::Some(e.kind),
+    };
+    assert!(gone == Option::Some(FfiErrorKind::LibraryNotFound));
+    let sha = var("COIL_FFI_TESTLIB_SHA256").ok() ?? panic "sha";
+    // Either case of hex digit.
+    assert!(Library::open(path, sha.to_upper()).is_ok());
+}
