@@ -1,0 +1,16 @@
+[package]
+name = "coil_ffi"
+version = "0.1.0"
+
+[module]
+roots = ["./src"]
+
+[ffi]
+search_paths = ["./native"]
+
+# The library the `extern "coilffi"` block links, for `coil package`
+# (--ffi-native). Build it with `make -C native`.
+[[ffi.native]]
+name = "coilffi"
+version = "0.1.0"
+path = "./native"

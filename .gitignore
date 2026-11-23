@@ -1,0 +1,6 @@
+native/*.so
+native/*.dylib
+native/*.dll
+tests/native/*.so
+tests/native/*.dylib
+tests/native/*.dll
