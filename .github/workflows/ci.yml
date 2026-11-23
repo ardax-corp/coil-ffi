@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+    branches: [main, feature/native]
+  pull_request:
+    branches: [main, feature/native]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CI: "true"
+
+jobs:
+  test:
+    name: coil test (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y libffi-dev build-essential pkg-config
+
+      # coil-ffi needs coil's native-era extern blocks (feature/native), which
+      # the `edge` release (a snapshot of main) does not have yet: build coil
+      # from that branch.
+      - uses: actions/checkout@v4
+        with:
+          repository: ardax-corp/coil-lang
+          ref: feature/native
+          path: .coil-lang
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ardax-corp/coil-stdlib
+          path: .coil-stdlib
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .coil-lang
+
+      - name: Build coil
+        run: cargo build --release --manifest-path .coil-lang/Cargo.toml --bin coil --bin coil-test --bin coil-fmt
+
+      - name: Format
+        run: .coil-lang/target/release/coil-fmt --check src tests examples
+
+      - name: Test
+        run: make test COIL=$PWD/.coil-lang/target/release/coil COIL_ROOTS="--root $PWD/.coil-stdlib/src"
