@@ -1,0 +1,29 @@
+// Calls libm's `cos`, looked up at run time.
+//
+// make native
+// coil examples/cos.coil --root src --allow-dload coilffi --dload-trusted coilffi \
+//     --ffi-search-path native --allow-env  (with COIL_FFI_LIBM and COIL_FFI_LIBM_SHA256 set)
+
+use coil_ffi::{Arg, Library, Type};
+use env::var;
+use io::sync::println;
+use string::format;
+
+fn main() {
+    let path = var("COIL_FFI_LIBM").ok() ?? "/lib/x86_64-linux-gnu/libm.so.6";
+    let sha = var("COIL_FFI_LIBM_SHA256").ok() ??
+              panic "set COIL_FFI_LIBM_SHA256 to the library's sha256";
+    let libm = match Library::open(path, sha) {
+        Result::Ok(l) => l,
+        Result::Err(e) => panic e.message,
+    };
+    let cos = match libm.function("cos", Vec::from([Type::Float]), Type::Float) {
+        Result::Ok(f) => f,
+        Result::Err(e) => panic e.message,
+    };
+    let r = match cos.call(Vec::from([Arg::Float(0.0)])) {
+        Result::Ok(v) => v,
+        Result::Err(e) => panic e.message,
+    };
+    let _ = println(format("cos(0) = %f", r.float()));
+}

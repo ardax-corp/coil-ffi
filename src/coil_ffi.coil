@@ -1,0 +1,752 @@
+// coil-ffi: call C functions chosen at run time. Open a shared library,
+// look a function up by name with its signature, and call it with a list
+// of arguments; read and write C memory by address. Written in Coil over
+// `libcoilffi` (native/coilffi.c), a small C library around libffi and
+// dlopen / dlsym that an `extern` block calls directly.
+//
+// A C function known when the program is written is better declared in an
+// `extern "lib" { … }` block: the call is a plain C call, with no
+// signature to look up and no argument list.
+
+use string::format;
+
+extern "coilffi" {
+    fn coil_ffi_last_error() -> string;
+    fn coil_ffi_open_pinned(string path, string sha256) -> int;
+    fn coil_ffi_last_sha256() -> string;
+    fn coil_ffi_symbol(int lib, string name) -> int;
+    fn coil_ffi_close(int lib);
+    fn coil_ffi_list() -> int;
+    fn coil_ffi_list_push(int list, int code, int handle);
+    fn coil_ffi_struct_type(int list) -> int;
+    fn coil_ffi_type_size(int ty) -> int;
+    fn coil_ffi_type_offset(int ty, int i) -> int;
+    fn coil_ffi_prepare(int list, int ret_code, int ret_handle, int fixed) -> int;
+    fn coil_ffi_args(int n) -> int;
+    fn coil_ffi_args_free(int args);
+    fn coil_ffi_set_i64(int args, int i, int v);
+    fn coil_ffi_set_i32(int args, int i, int v);
+    fn coil_ffi_set_i16(int args, int i, int v);
+    fn coil_ffi_set_i8(int args, int i, int v);
+    fn coil_ffi_set_u64(int args, int i, int v);
+    fn coil_ffi_set_u32(int args, int i, int v);
+    fn coil_ffi_set_u16(int args, int i, int v);
+    fn coil_ffi_set_u8(int args, int i, int v);
+    fn coil_ffi_set_f64(int args, int i, float v);
+    fn coil_ffi_set_ptr(int args, int i, int v);
+    fn coil_ffi_set_struct(int args, int i, int addr);
+    fn coil_ffi_call(int call, int fn_addr, int args, int out);
+    fn coil_ffi_alloc(int size) -> int;
+    fn coil_ffi_free(int p);
+    fn coil_ffi_strdup(string s) -> int;
+    fn coil_ffi_cstr(int p) -> string;
+    fn coil_ffi_copy_in(int dst, constbytes src, int n);
+    fn coil_ffi_copy_out(bytes dst, int src, int n);
+    fn coil_ffi_read_i64(int addr, int off) -> int;
+    fn coil_ffi_read_i32(int addr, int off) -> int;
+    fn coil_ffi_read_i16(int addr, int off) -> int;
+    fn coil_ffi_read_i8(int addr, int off) -> int;
+    fn coil_ffi_read_u64(int addr, int off) -> int;
+    fn coil_ffi_read_u32(int addr, int off) -> int;
+    fn coil_ffi_read_u16(int addr, int off) -> int;
+    fn coil_ffi_read_u8(int addr, int off) -> int;
+    fn coil_ffi_read_f64(int addr, int off) -> float;
+    fn coil_ffi_read_f32(int addr, int off) -> float;
+    fn coil_ffi_write_i64(int addr, int off, int v);
+    fn coil_ffi_write_i32(int addr, int off, int v);
+    fn coil_ffi_write_i16(int addr, int off, int v);
+    fn coil_ffi_write_i8(int addr, int off, int v);
+    fn coil_ffi_write_u64(int addr, int off, int v);
+    fn coil_ffi_write_u32(int addr, int off, int v);
+    fn coil_ffi_write_u16(int addr, int off, int v);
+    fn coil_ffi_write_u8(int addr, int off, int v);
+    fn coil_ffi_write_f64(int addr, int off, float v);
+    fn coil_ffi_write_f32(int addr, int off, float v);
+}
+
+/// The category of a coil-ffi failure, read from `FfiError.kind`.
+#[derive(Show, Eq)]
+enum FfiErrorKind {
+    /// The library could not be opened (no such file, or not a library).
+    LibraryNotFound,
+    /// The library's sha256 is not the one `Library::open` was given.
+    HashMismatch,
+    /// The library does not export the symbol.
+    SymbolNotFound,
+    /// `call` got a different number of arguments than the signature has.
+    ArityMismatch,
+    /// An argument does not fit its parameter's type (a `Str` for an
+    /// `Int`, a struct of the wrong shape).
+    TypeMismatch,
+    /// The signature is malformed (`Void` as a parameter, an empty struct),
+    /// or libffi rejected it.
+    InvalidSignature,
+    /// A null pointer or a count out of range.
+    Unsupported,
+}
+
+/// The error of every fallible coil-ffi call: its kind, and a message.
+#[derive(Show, Eq)]
+enum FfiError {
+    FfiError { kind: FfiErrorKind, message: string },
+}
+
+fn fail(FfiErrorKind kind, string message) -> FfiError {
+    return FfiError::FfiError { kind: kind, message: message };
+}
+
+/// A C type, for a parameter or result in `Library::function`, or a field
+/// in `StructType::new`.
+#[derive(Show, Eq)]
+enum Type {
+    /// No value: a result type only.
+    Void,
+    /// `int64_t`, as `int`.
+    Int,
+    /// `double`, as `float`.
+    Float,
+    /// C `bool` (one byte), as `bool`.
+    Bool,
+    /// `void *`, as an `int` address.
+    Ptr,
+    /// `const char *`: a `string` argument is passed as a temporary
+    /// NUL-terminated copy; a result is copied into a `string`.
+    String,
+    Int8,
+    Int16,
+    Int32,
+    UInt8,
+    UInt16,
+    UInt32,
+    /// `uint64_t`, as `int`: values above the largest `int` come back
+    /// negative (the same 64 bits).
+    UInt64,
+    /// A C struct by value, as a `Value::Struct` of its fields.
+    Struct(StructType),
+}
+
+/// A C struct's layout: its fields' types, offsets and its size, as the C
+/// ABI lays them out.
+#[derive(Show, Eq)]
+class StructType {
+    pub fields: Vec<Type>,
+    pub offsets: Vec<int>,
+    pub size: int,
+    pub handle: int,
+}
+
+impl StructType {
+    /// The layout of a struct with `fields`, in order. `Err` with
+    /// `InvalidSignature` for no fields, a `Void` or a `String` field
+    /// (a `char *` field is a `Ptr`).
+    pub static fn new(Vec<Type> fields) -> Result<StructType, FfiError> {
+        let list = coil_ffi_list();
+        for f in fields {
+            if f == Type::String {
+                raise fail(
+                    FfiErrorKind::InvalidSignature,
+                    "a struct field cannot be a String; use Ptr",
+                );
+            }
+            coil_ffi_list_push(list, code_of(f), handle_of(f));
+        }
+        let handle = coil_ffi_struct_type(list);
+        if handle == 0 {
+            raise fail(FfiErrorKind::InvalidSignature, coil_ffi_last_error());
+        }
+        let offsets: Vec<int> = Vec::new();
+        for i in 0..fields.len() {
+            offsets.push(coil_ffi_type_offset(handle, i));
+        }
+        return new StructType(fields, offsets, coil_ffi_type_size(handle), handle);
+    }
+}
+
+// The shim's type codes (native/coilffi.c).
+fn code_of(Type t) -> int {
+    return match t {
+        Type::Void => 0,
+        Type::Int => 1,
+        Type::Float => 2,
+        Type::Bool => 3,
+        Type::Ptr => 4,
+        Type::String => 4,
+        Type::Int8 => 5,
+        Type::Int16 => 6,
+        Type::Int32 => 7,
+        Type::UInt8 => 8,
+        Type::UInt16 => 9,
+        Type::UInt32 => 10,
+        Type::UInt64 => 11,
+        Type::Struct(_) => 12,
+    };
+}
+
+fn handle_of(Type t) -> int {
+    return match t {
+        Type::Struct(s) => s.handle,
+        default => 0,
+    };
+}
+
+/// An argument to `Function::call`. Each must fit its parameter: `Int`
+/// for every integer type, `Float`, `Bool`, `Ptr` (an address) for `Ptr`,
+/// `Str` for `String`, and `Struct` (the fields, in order) for a struct.
+#[derive(Show, Eq)]
+enum Arg {
+    Int(int),
+    Float(float),
+    Bool(bool),
+    Ptr(int),
+    Str(string),
+    Struct(Vec<Arg>),
+}
+
+/// A result of `Function::call`, by the signature's result type: `Unit`
+/// for `Void`, `Int` for every integer type and `Ptr`, `Float`, `Bool`,
+/// `Str` (a copy) for `String`, `Struct` for a struct.
+#[derive(Show, Eq)]
+enum Value {
+    Unit,
+    Int(int),
+    Float(float),
+    Bool(bool),
+    Str(string),
+    Struct(Vec<Value>),
+}
+
+impl Value {
+    /// The `int` of an `Int`; `0` for any other value.
+    pub fn int() -> int {
+        return match self {
+            Value::Int(n) => n,
+            default => 0,
+        };
+    }
+
+    /// The `float` of a `Float`; `0.0` for any other value.
+    pub fn float() -> float {
+        return match self {
+            Value::Float(x) => x,
+            default => 0.0,
+        };
+    }
+
+    /// The `bool` of a `Bool`; `false` for any other value.
+    pub fn bool() -> bool {
+        return match self {
+            Value::Bool(b) => b,
+            default => false,
+        };
+    }
+
+    /// The `string` of a `Str`; `""` for any other value.
+    pub fn str() -> string {
+        return match self {
+            Value::Str(s) => s,
+            default => "",
+        };
+    }
+}
+
+/// A C function with a fixed signature, ready to call.
+class Function {
+    pub address: int,
+    pub params: Vec<Type>,
+    pub ret: Type,
+    cif: int,
+}
+
+impl Function {
+    /// The function at `address` (from `Library::symbol`, or a function
+    /// pointer C returned) with parameters `params` and result `ret`. For a
+    /// variadic function, `fixed` is how many leading parameters are fixed
+    /// (`-1` for a plain one).
+    pub static fn at(
+        int address,
+        Vec<Type> params,
+        Type ret,
+        int fixed,
+    ) -> Result<Function, FfiError> {
+        if address == 0 {
+            raise fail(FfiErrorKind::Unsupported, "a null function pointer");
+        }
+        let list = coil_ffi_list();
+        for p in params {
+            if p == Type::Void {
+                raise fail(FfiErrorKind::InvalidSignature, "Void is a result type only");
+            }
+            coil_ffi_list_push(list, code_of(p), handle_of(p));
+        }
+        let cif = coil_ffi_prepare(list, code_of(ret), handle_of(ret), fixed);
+        if cif == 0 {
+            raise fail(FfiErrorKind::InvalidSignature, coil_ffi_last_error());
+        }
+        return new Function(address, params, ret, cif);
+    }
+
+    /// Calls the function with `args`, one per parameter. `Err` with
+    /// `ArityMismatch` or `TypeMismatch` before anything is called. A wrong
+    /// signature or pointer is not caught: it can crash the program.
+    pub fn call(Vec<Arg> args) -> Result<Value, FfiError> {
+        if args.len() != self.params.len() {
+            raise fail(
+                FfiErrorKind::ArityMismatch,
+                "expected " + format("%i", self.params.len()) + " arguments, got " +
+                format("%i", args.len()),
+            );
+        }
+        let slots = coil_ffi_args(args.len());
+        let temps: Vec<int> = Vec::new();
+        for i in 0..args.len() {
+            match set_arg(slots, i, self.params[i], args[i], temps) {
+                Result::Ok(_) => {},
+                Result::Err(e) => {
+                    free_all(slots, temps);
+                    raise e;
+                },
+            }
+        }
+        let out = coil_ffi_alloc(result_size(self.ret));
+        coil_ffi_call(self.cif, self.address, slots, out);
+        let value = read_value(self.ret, out, 0);
+        coil_ffi_free(out);
+        free_all(slots, temps);
+        return value;
+    }
+}
+
+/// A C variadic function: its fixed parameters, then any extra arguments.
+class Variadic {
+    pub address: int,
+    pub params: Vec<Type>,
+    pub ret: Type,
+}
+
+impl Variadic {
+    /// Calls the function with the fixed arguments first, then the extra
+    /// ones, each by C's default promotions. `Err` with `ArityMismatch` for
+    /// fewer arguments than fixed parameters, or `TypeMismatch` for a
+    /// struct among the extra ones.
+    pub fn call(Vec<Arg> args) -> Result<Value, FfiError> {
+        let fixed = self.params.len();
+        if args.len() < fixed {
+            raise fail(
+                FfiErrorKind::ArityMismatch,
+                "expected at least " + format("%i", fixed) + " arguments, got " +
+                format("%i", args.len()),
+            );
+        }
+        let params: Vec<Type> = Vec::new();
+        for p in self.params {
+            params.push(p);
+        }
+        for i in fixed..args.len() {
+            params
+                .push(
+                    match args[i] {
+                        Arg::Int(_) => Type::Int,
+                        Arg::Float(_) => Type::Float,
+                        Arg::Bool(_) => Type::Int32,
+                        Arg::Ptr(_) => Type::Ptr,
+                        Arg::Str(_) => Type::String,
+                        Arg::Struct(_) => raise fail(
+                            FfiErrorKind::TypeMismatch,
+                            "a struct cannot be a variadic argument",
+                        ),
+                    },
+                );
+        }
+        let promoted: Vec<Arg> = Vec::new();
+        for i in 0..args.len() {
+            promoted
+                .push(
+                    match args[i] {
+                        Arg::Bool(b) => if i >= fixed {
+                            Arg::Int(bool_int(b))
+                        } else {
+                            Arg::Bool(b)
+                        },
+                        default => args[i],
+                    },
+                );
+        }
+        let f = Function::at(self.address, params, self.ret, fixed)?;
+        return f.call(promoted)?;
+    }
+}
+
+/// An open shared library.
+class Library {
+    pub path: string,
+    handle: int,
+}
+
+impl Library {
+    /// Opens the shared library at `path` if the file's sha256 is
+    /// `sha256` (64 hex digits, either case). The hash is read from the
+    /// same open file that is loaded, so the file cannot change between
+    /// the check and the load. Native code runs with the full privileges of
+    /// the process, so every library opened this way is pinned.
+    ///
+    /// `Err` with `HashMismatch` (its message names the hash the file has)
+    /// or `LibraryNotFound` when the file cannot be read or loaded.
+    pub static fn open(string path, string sha256) -> Result<Library, FfiError> {
+        let handle = coil_ffi_open_pinned(path, sha256);
+        if handle == -1 {
+            raise fail(
+                FfiErrorKind::HashMismatch,
+                "`" + path + "` has sha256 " + coil_ffi_last_sha256() + ", not the pinned " + sha256,
+            );
+        }
+        if handle == 0 {
+            raise fail(FfiErrorKind::LibraryNotFound, "`" + path + "`: " + coil_ffi_last_error());
+        }
+        return new Library(path, handle);
+    }
+
+    /// The address of the symbol `name`. `Err` with `SymbolNotFound`.
+    pub fn symbol(string name) -> Result<int, FfiError> {
+        let addr = coil_ffi_symbol(self.handle, name);
+        if addr == 0 {
+            raise fail(FfiErrorKind::SymbolNotFound, coil_ffi_last_error());
+        }
+        return addr;
+    }
+
+    /// The C function `name` with parameter types `params` and result
+    /// `ret`. `Err` with `SymbolNotFound` or `InvalidSignature`.
+    pub fn function(string name, Vec<Type> params, Type ret) -> Result<Function, FfiError> {
+        return Function::at(self.symbol(name)?, params, ret, -1)?;
+    }
+
+    /// A C variadic function such as `printf`: `params` are its fixed
+    /// parameters, and each call's extra arguments follow C's default
+    /// promotions (`Int`, `Float`, `Ptr` or `Str`; a `Bool` goes as an
+    /// `int`).
+    pub fn variadic(string name, Vec<Type> params, Type ret) -> Result<Variadic, FfiError> {
+        return new Variadic(self.symbol(name)?, params, ret);
+    }
+
+    /// Closes the library. Its functions must not be called after.
+    pub fn close() {
+        if self.handle != 0 {
+            coil_ffi_close(self.handle);
+            self.handle = 0;
+        }
+    }
+}
+
+fn free_all(int slots, Vec<int> temps) {
+    for t in temps {
+        coil_ffi_free(t);
+    }
+    coil_ffi_args_free(slots);
+}
+
+fn result_size(Type t) -> int {
+    return match t {
+        Type::Struct(s) => if s.size > 8 {
+            s.size
+        } else {
+            8
+        },
+        default => 8,
+    };
+}
+
+fn mismatch(Type t, Arg a) -> FfiError {
+    return fail(
+        FfiErrorKind::TypeMismatch,
+        format_arg(a) + " does not fit a " + format_type(t) + " parameter",
+    );
+}
+
+fn format_type(Type t) -> string {
+    return match t {
+        Type::Struct(_) => "struct",
+        default => format("%v", t),
+    };
+}
+
+fn format_arg(Arg a) -> string {
+    return match a {
+        Arg::Int(_) => "an Int",
+        Arg::Float(_) => "a Float",
+        Arg::Bool(_) => "a Bool",
+        Arg::Ptr(_) => "a Ptr",
+        Arg::Str(_) => "a Str",
+        Arg::Struct(_) => "a Struct",
+    };
+}
+
+// Store `a` as parameter `i` of type `t`; a string or struct copy goes in
+// `temps`, freed after the call.
+fn set_arg(int slots, int i, Type t, Arg a, Vec<int> temps) -> Result<(), FfiError> {
+    match a {
+        Arg::Int(n) => {
+            match t {
+                Type::Int => coil_ffi_set_i64(slots, i, n),
+                Type::Int8 => coil_ffi_set_i8(slots, i, n),
+                Type::Int16 => coil_ffi_set_i16(slots, i, n),
+                Type::Int32 => coil_ffi_set_i32(slots, i, n),
+                Type::UInt8 => coil_ffi_set_u8(slots, i, n),
+                Type::UInt16 => coil_ffi_set_u16(slots, i, n),
+                Type::UInt32 => coil_ffi_set_u32(slots, i, n),
+                Type::UInt64 => coil_ffi_set_u64(slots, i, n),
+                Type::Ptr => coil_ffi_set_ptr(slots, i, n),
+                default => raise mismatch(t, a),
+            }
+        },
+        Arg::Ptr(p) => {
+            if t != Type::Ptr {
+                raise mismatch(t, a);
+            }
+            coil_ffi_set_ptr(slots, i, p);
+        },
+        Arg::Float(x) => {
+            if t != Type::Float {
+                raise mismatch(t, a);
+            }
+            coil_ffi_set_f64(slots, i, x);
+        },
+        Arg::Bool(b) => {
+            if t != Type::Bool {
+                raise mismatch(t, a);
+            }
+            coil_ffi_set_u8(slots, i, bool_int(b));
+        },
+        Arg::Str(s) => {
+            if t != Type::String {
+                raise mismatch(t, a);
+            }
+            let copy = coil_ffi_strdup(s);
+            temps.push(copy);
+            coil_ffi_set_ptr(slots, i, copy);
+        },
+        Arg::Struct(fields) => {
+            let st = match t {
+                Type::Struct(st) => st,
+                default => raise mismatch(t, a),
+            };
+            let mem = coil_ffi_alloc(st.size);
+            temps.push(mem);
+            write_struct(st, fields, mem, 0)?;
+            coil_ffi_set_struct(slots, i, mem);
+        },
+    }
+    return;
+}
+
+fn bool_int(bool b) -> int {
+    if b {
+        return 1;
+    }
+    return 0;
+}
+
+// Write the struct `fields` of layout `st` at `addr + base`.
+fn write_struct(StructType st, Vec<Arg> fields, int addr, int base) -> Result<(), FfiError> {
+    if fields.len() != st.fields.len() {
+        raise fail(
+            FfiErrorKind::TypeMismatch,
+            "a struct of " + format("%i", st.fields.len()) + " fields got " +
+            format("%i", fields.len()),
+        );
+    }
+    for i in 0..fields.len() {
+        write_field(st.fields[i], fields[i], addr, base + st.offsets[i])?;
+    }
+    return;
+}
+
+fn write_field(Type t, Arg a, int addr, int off) -> Result<(), FfiError> {
+    match a {
+        Arg::Int(n) => {
+            match t {
+                Type::Int => coil_ffi_write_i64(addr, off, n),
+                Type::Int8 => coil_ffi_write_i8(addr, off, n),
+                Type::Int16 => coil_ffi_write_i16(addr, off, n),
+                Type::Int32 => coil_ffi_write_i32(addr, off, n),
+                Type::UInt8 => coil_ffi_write_u8(addr, off, n),
+                Type::UInt16 => coil_ffi_write_u16(addr, off, n),
+                Type::UInt32 => coil_ffi_write_u32(addr, off, n),
+                Type::UInt64 => coil_ffi_write_u64(addr, off, n),
+                Type::Ptr => coil_ffi_write_i64(addr, off, n),
+                default => raise mismatch(t, a),
+            }
+        },
+        Arg::Ptr(p) => {
+            if t != Type::Ptr {
+                raise mismatch(t, a);
+            }
+            coil_ffi_write_i64(addr, off, p);
+        },
+        Arg::Float(x) => {
+            if t != Type::Float {
+                raise mismatch(t, a);
+            }
+            coil_ffi_write_f64(addr, off, x);
+        },
+        Arg::Bool(b) => {
+            if t != Type::Bool {
+                raise mismatch(t, a);
+            }
+            coil_ffi_write_u8(addr, off, bool_int(b));
+        },
+        Arg::Str(_) => raise mismatch(t, a),
+        Arg::Struct(fields) => {
+            let st = match t {
+                Type::Struct(st) => st,
+                default => raise mismatch(t, a),
+            };
+            write_struct(st, fields, addr, off)?;
+        },
+    }
+    return;
+}
+
+// The value of type `t` at `addr + off` (a result slot, or a struct field).
+fn read_value(Type t, int addr, int off) -> Value {
+    return match t {
+        Type::Void => Value::Unit,
+        Type::Int => Value::Int(coil_ffi_read_i64(addr, off)),
+        Type::UInt64 => Value::Int(coil_ffi_read_u64(addr, off)),
+        Type::Ptr => Value::Int(coil_ffi_read_i64(addr, off)),
+        Type::Float => Value::Float(coil_ffi_read_f64(addr, off)),
+        Type::Bool => Value::Bool(coil_ffi_read_u8(addr, off) != 0),
+        Type::String => Value::Str(coil_ffi_cstr(coil_ffi_read_i64(addr, off))),
+        Type::Struct(st) => {
+            let fields: Vec<Value> = Vec::new();
+            for i in 0..st.fields.len() {
+                fields.push(read_value(st.fields[i], addr, off + st.offsets[i]));
+            }
+            Value::Struct(fields)
+        },
+        default => Value::Int(read_small(t, addr, off)),
+    };
+}
+
+// A small integer: a struct field holds it at its own width; a result slot
+// holds it widened to a whole word (libffi's `ffi_arg`), which reading it at
+// its own width at offset 0 also gives on little-endian hosts.
+fn read_small(Type t, int addr, int off) -> int {
+    return match t {
+        Type::Int8 => coil_ffi_read_i8(addr, off),
+        Type::Int16 => coil_ffi_read_i16(addr, off),
+        Type::Int32 => coil_ffi_read_i32(addr, off),
+        Type::UInt8 => coil_ffi_read_u8(addr, off),
+        Type::UInt16 => coil_ffi_read_u16(addr, off),
+        default => coil_ffi_read_u32(addr, off),
+    };
+}
+
+/// Raw C memory by address: reads, writes, allocation and C strings. An
+/// address is not checked: a wrong one can crash the program.
+class Ptr {}
+
+impl Ptr {
+    /// `count` 64-bit integers (`int64_t`) from `addr`. `Err` with
+    /// `Unsupported` for a null `addr` or a `count` outside
+    /// `0..=1048576`.
+    pub static fn read_ints(int addr, int count) -> Result<Vec<int>, FfiError> {
+        if addr == 0 || count < 0 || count > 1048576 {
+            raise fail(FfiErrorKind::Unsupported, "a null pointer or a count out of range");
+        }
+        let out: Vec<int> = Vec::new();
+        for i in 0..count {
+            out.push(coil_ffi_read_i64(addr, i * 8));
+        }
+        return out;
+    }
+
+    /// The `int64_t` at `addr + off`.
+    pub static fn read_i64(int addr, int off) -> int {
+        return coil_ffi_read_i64(addr, off);
+    }
+
+    /// The `int32_t` at `addr + off`, sign-extended.
+    pub static fn read_i32(int addr, int off) -> int {
+        return coil_ffi_read_i32(addr, off);
+    }
+
+    /// The `uint32_t` at `addr + off`.
+    pub static fn read_u32(int addr, int off) -> int {
+        return coil_ffi_read_u32(addr, off);
+    }
+
+    /// The `uint8_t` at `addr + off`.
+    pub static fn read_u8(int addr, int off) -> int {
+        return coil_ffi_read_u8(addr, off);
+    }
+
+    /// The `double` at `addr + off`.
+    pub static fn read_f64(int addr, int off) -> float {
+        return coil_ffi_read_f64(addr, off);
+    }
+
+    /// The `float` at `addr + off`, widened.
+    pub static fn read_f32(int addr, int off) -> float {
+        return coil_ffi_read_f32(addr, off);
+    }
+
+    /// Writes `v` as an `int64_t` at `addr + off`.
+    pub static fn write_i64(int addr, int off, int v) {
+        coil_ffi_write_i64(addr, off, v);
+    }
+
+    /// Writes `v` as an `int32_t` at `addr + off`.
+    pub static fn write_i32(int addr, int off, int v) {
+        coil_ffi_write_i32(addr, off, v);
+    }
+
+    /// Writes `v` as a `uint8_t` at `addr + off`.
+    pub static fn write_u8(int addr, int off, int v) {
+        coil_ffi_write_u8(addr, off, v);
+    }
+
+    /// Writes `v` as a `double` at `addr + off`.
+    pub static fn write_f64(int addr, int off, float v) {
+        coil_ffi_write_f64(addr, off, v);
+    }
+
+    /// `n` bytes from `addr`.
+    pub static fn read_bytes(int addr, int n) -> Vec<byte> {
+        let out: Vec<byte> = Vec::new();
+        for _ in 0..n {
+            out.push(0 as byte);
+        }
+        if n > 0 {
+            coil_ffi_copy_out(out, addr, n);
+        }
+        return out;
+    }
+
+    /// Copies `data` to `addr`.
+    pub static fn write_bytes(int addr, Vec<byte> data) {
+        if data.len() > 0 {
+            coil_ffi_copy_in(addr, data, data.len());
+        }
+    }
+
+    /// The NUL-terminated C string at `addr`, copied (`""` for null).
+    pub static fn read_string(int addr) -> string {
+        return coil_ffi_cstr(addr);
+    }
+
+    /// `size` zeroed bytes from C's heap; free them with `Ptr::free`.
+    pub static fn alloc(int size) -> int {
+        return coil_ffi_alloc(size);
+    }
+
+    /// Frees what `Ptr::alloc` or `Ptr::string` returned.
+    pub static fn free(int addr) {
+        coil_ffi_free(addr);
+    }
+
+    /// A NUL-terminated copy of `s` on C's heap, for C to keep; free it
+    /// with `Ptr::free`.
+    pub static fn string(string s) -> int {
+        return coil_ffi_strdup(s);
+    }
+}
