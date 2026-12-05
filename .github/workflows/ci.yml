@@ -2,9 +2,9 @@ name: ci
 
 on:
   push:
-    branches: [main, feature/native]
+    branches: [main]
   pull_request:
-    branches: [main, feature/native]
+    branches: [main]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -23,29 +23,16 @@ jobs:
       - name: Install deps
         run: sudo apt-get update && sudo apt-get install -y libffi-dev build-essential pkg-config
 
-      # coil-ffi needs coil's native-era extern blocks (feature/native), which
-      # the `edge` release (a snapshot of main) does not have yet: build coil
-      # from that branch.
-      - uses: actions/checkout@v4
+      # coil comes from the coil-lang `edge` release (a snapshot of its main,
+      # rebuilt after every green coil-lang CI run) instead of a source build.
+      - name: Install coil (edge)
+        id: coil
+        uses: ardax-corp/coil-lang/.github/actions/setup-coil@main
         with:
-          repository: ardax-corp/coil-lang
-          ref: feature/native
-          path: .coil-lang
-
-      - uses: actions/checkout@v4
-        with:
-          repository: ardax-corp/coil-stdlib
-          path: .coil-stdlib
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: .coil-lang
-
-      - name: Build coil
-        run: cargo build --release --manifest-path .coil-lang/Cargo.toml --bin coil --bin coil-test --bin coil-fmt
+          stdlib: true
 
       - name: Format
-        run: .coil-lang/target/release/coil-fmt --check src tests examples
+        run: coil-fmt --check src tests examples
 
       - name: Test
-        run: make test COIL=$PWD/.coil-lang/target/release/coil COIL_ROOTS="--root $PWD/.coil-stdlib/src"
+        run: make test COIL="${{ steps.coil.outputs.coil }}" COIL_ROOTS="--root ${{ steps.coil.outputs.stdlib }}"
