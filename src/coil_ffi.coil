@@ -51,7 +51,7 @@ extern "coilffi" {
     fn coil_ffi_read_u16(int addr, int off) -> int;
     fn coil_ffi_read_u8(int addr, int off) -> int;
     fn coil_ffi_read_f64(int addr, int off) -> float;
-    fn coil_ffi_read_f32(int addr, int off) -> float;
+    fn coil_ffi_read_f32(int addr, int off) -> float32;
     fn coil_ffi_write_i64(int addr, int off, int v);
     fn coil_ffi_write_i32(int addr, int off, int v);
     fn coil_ffi_write_i16(int addr, int off, int v);
@@ -61,7 +61,7 @@ extern "coilffi" {
     fn coil_ffi_write_u16(int addr, int off, int v);
     fn coil_ffi_write_u8(int addr, int off, int v);
     fn coil_ffi_write_f64(int addr, int off, float v);
-    fn coil_ffi_write_f32(int addr, int off, float v);
+    fn coil_ffi_write_f32(int addr, int off, float32 v);
 }
 
 /// The category of a coil-ffi failure, read from `FfiError.kind`.
@@ -685,8 +685,8 @@ impl Ptr {
         return coil_ffi_read_f64(addr, off);
     }
 
-    /// The `float` at `addr + off`, widened.
-    pub static fn read_f32(int addr, int off) -> float {
+    /// The C `float` at `addr + off`, as a `float32`.
+    pub static fn read_f32(int addr, int off) -> float32 {
         return coil_ffi_read_f32(addr, off);
     }
 
@@ -708,6 +708,11 @@ impl Ptr {
     /// Writes `v` as a `double` at `addr + off`.
     pub static fn write_f64(int addr, int off, float v) {
         coil_ffi_write_f64(addr, off, v);
+    }
+
+    /// Writes `v` as a C `float` at `addr + off`.
+    pub static fn write_f32(int addr, int off, float32 v) {
+        coil_ffi_write_f32(addr, off, v);
     }
 
     /// `n` bytes from `addr`.
