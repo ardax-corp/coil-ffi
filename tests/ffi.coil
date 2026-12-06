@@ -133,6 +133,10 @@ test("C memory by address") {
     Ptr::write_f64(mem, 8, 2.5);
     assert!(Ptr::read_i32(mem, 0) == -5 && Ptr::read_u32(mem, 0) == 4294967291);
     assert!(Ptr::read_f64(mem, 8) == 2.5);
+    // A C `float` is a coil `float32`: it reads back exactly as stored.
+    Ptr::write_f32(mem, 4, 0.1);
+    assert!(Ptr::read_f32(mem, 4) == (0.1 as float32));
+    assert!(Ptr::read_f32(mem, 4).show() == "0.1");
     Ptr::write_bytes(mem, Vec::from([104 as byte, 105 as byte, 0 as byte]));
     assert!(Ptr::read_string(mem) == "hi");
     assert!(Ptr::read_bytes(mem, 2) == Vec::from([104 as byte, 105 as byte]));

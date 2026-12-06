@@ -291,7 +291,7 @@ ACCESS(u32, uint32_t, int64_t)
 ACCESS(u16, uint16_t, int64_t)
 ACCESS(u8, uint8_t, int64_t)
 ACCESS(f64, double, double)
-ACCESS(f32, float, double)
+ACCESS(f32, float, float)
 
 // ---- sha256 (pinned opens) -----------------------------------------------
 
